@@ -1,0 +1,18 @@
+#!/bin/zsh
+# navi cheat sheet shortcuts
+
+(($+commands[navi])) || return 0
+
+alias cheats='navi'
+alias cheats-daily='navi --tag-rules "daily"'
+
+alias cheats-cc='navi --tag-rules "cc"'
+alias cheats-net='navi --tag-rules "network,ssh,curl,xh,httpie,doggo,doge,proxy"'
+alias cheats-k8s='navi --tag-rules "kubectl,helm,docker,dockman,lazydocker,dive"'
+alias cheats-git='navi --tag-rules "git,gh,lazygit"'
+alias cheats-data='navi --tag-rules "jq,yq,gron,grep,awk,regex"'
+alias cheats-aws='navi --tag-rules "aws"'
+alias cheats-mac='navi --tag-rules "macos,defaults,brew"'
+
+alias cheats-edit='${EDITOR:-vim} $HOME/.config/navi/cheats'
+alias cheat-add='${EDITOR:-vim} $HOME/.config/navi/cheats/personal.cheat'

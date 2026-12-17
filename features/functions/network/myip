@@ -1,0 +1,728 @@
+# myip — public/local IP information lookup
+#
+# Zsh autoload file: functions/network/myip
+# Register with: autoload -Uz myip
+#
+# Usage:
+#   myip [-q|--quick] [-v|--verbose] [-6|--ipv6] [-l|--local]
+#        [-p|--provider NAME] [-o|--output default|json|kv]
+#        [-c|--copy] [-f|--field FIELD] [--no-cache] [-h|--help]
+#
+# Requires the shared helpers loaded by helper/init.zsh:
+#   cc_info, cc_warn, cc_error, _cc_require_cmd, _cc_retry
+
+emulate -L zsh
+
+# Ensure the shared helper layer has been loaded.
+if ! (( $+functions[_cc_require_cmd] && $+functions[_cc_retry] && $+functions[cc_error] )); then
+  print -u2 -- "myip: required helpers are not loaded (_cc_require_cmd, _cc_retry, cc_error)."
+  return 1
+fi
+
+# Load configuration if available
+if command -v cybercat_config_get >/dev/null 2>&1; then
+  # Use configuration system
+  local DEFAULT_PROVIDER="$(cybercat_config_get "myip.default_provider" "bigdatacloud")"
+  local fallback_providers_str="$(cybercat_config_get "myip.fallback_providers" "ipinfo,ipinfolite,ipapi,freeipapi,identme")"
+  local FALLBACK_PROVIDERS=(${(s:,:)fallback_providers_str})
+  local CURL_TIMEOUT_SECONDS="$(cybercat_config_get_int "myip.curl_timeout_seconds" 10)"
+  local CACHE_EXPIRY_SECONDS="$(cybercat_config_get_int "myip.cache_expiry_seconds" 300)"
+  local CACHE_DIR="$(cybercat_config_get "cache.default_cache_dir" "${CYBERCAT_CONFIG:-$HOME/.config/cybercat}/profile/cache")/myip"
+else
+  # Fallback to hardcoded values
+  local DEFAULT_PROVIDER="bigdatacloud"
+  local FALLBACK_PROVIDERS=("ipinfo" "ipinfolite" "ipapi" "freeipapi" "identme")
+  local CURL_TIMEOUT_SECONDS=10
+  local CACHE_EXPIRY_SECONDS=300
+  local CACHE_DIR="${CYBERCAT_CONFIG:-$HOME/.config/cybercat}/profile/cache/myip"
+fi
+
+# --- Runtime Configuration ---
+local SELECTED_PROVIDER="$DEFAULT_PROVIDER"
+local QUICK_MODE=false
+local VERBOSE_MODE=false
+local IPV6_MODE=false
+local LOCAL_MODE=false
+local API_URL=""
+local JSON_RESPONSE=""
+
+local OUTPUT_FORMAT="default" # default, json, kv
+local COPY_IP=false
+local SPECIFIC_FIELD=""
+local NO_CACHE=false
+
+# --- Enhanced Cache Settings ---
+local CACHE_FILE="${CACHE_DIR}/public_ip_cache.json"
+
+# Create cache directory if it doesn't exist
+if [[ ! -d "$CACHE_DIR" ]] && ! mkdir -p "$CACHE_DIR"; then
+  cc_error "Cannot create cache directory: $CACHE_DIR"
+  return 1
+fi
+
+# --- API Key Storage ---
+typeset -A API_TOKENS
+if command -v cybercat_config_get >/dev/null 2>&1; then
+  # Use configuration system for API keys
+  API_TOKENS[ipinfo]="$(cybercat_config_get "api_keys.ipinfo_key" "${MYIP_IPINFO_API_KEY:-}")"
+  API_TOKENS[ipinfolite]="$(cybercat_config_get "api_keys.ipinfolite_key" "${MYIP_IPINFOLITE_API_KEY:-}")"
+  API_TOKENS[bigdatacloud]="$(cybercat_config_get "api_keys.bigdatacloud_key" "${MYIP_BIGDATACLOUD_API_KEY:-}")"
+else
+  # Fallback to environment variables
+  API_TOKENS[ipinfo]="${MYIP_IPINFO_API_KEY:-}"
+  API_TOKENS[ipinfolite]="${MYIP_IPINFOLITE_API_KEY:-}"
+  API_TOKENS[bigdatacloud]="${MYIP_BIGDATACLOUD_API_KEY:-}"
+fi
+
+# --- Associative arrays for provider URLs and field mappings ---
+typeset -A provider_urls
+provider_urls=(
+  ["ipinfo"]="https://ipinfo.io"
+  ["ipinfolite"]="https://api.ipinfo.io/lite" # New: IPinfo Lite URL
+  ["ipapi"]="http://ip-api.com/json"          # Using HTTP for ip-api free tier, HTTPS also available
+  ["freeipapi"]="https://free.freeipapi.com/api/json"
+  ["identme"]="https://ident.me/json"
+  ["bigdatacloud"]="https://api-bdc.net/data/ip-geolocation" # BigDataCloud API
+)
+
+# Maps generic field names to provider-specific JSON keys
+typeset -A field_map
+# Order: ipinfo.io, ip-api.com, freeipapi.com, ident.me, ipinfolite.io, bigdatacloud
+field_map=(
+  ["ip"]="ip query ipAddress ip ip ip"
+  ["hostname"]="hostname hostname hostname hostname hostname network.organisation"
+  ["city"]="city city cityName city city location.city"
+  ["region"]="region region regionName region region location.principalSubdivision"
+  ["country_code"]="country countryCode countryCode country country_code country.isoAlpha2"
+  ["country_name"]="country_name country countryName country country country.name"
+  ["continent_code"]="continent_code continent_code continent_code continent_code continent_code location.continentCode"
+  ["continent_name"]="continent continent continent continent continent location.continent"
+  ["loc"]="loc lat,lon latitude,longitude loc loc location.latitude,location.longitude"
+  ["postal"]="postal zip zipCode postal postal location.postcode"
+  ["timezone"]="timezone timezone timeZone timezone timezone location.timeZone.ianaTimeId"
+  ["org"]="org org organization org as_name network.organisation"
+  ["isp"]="isp isp isp isp isp network.organisation"
+  ["as"]="as as as as asn network.carriers[0].asn"
+  ["as_domain"]="as_domain as_domain as_domain as_domain as_domain network.carriers[0].organisation"
+  ["bogon"]="bogon bogon bogon bogon bogon network.isBogon"
+  ["anycast"]="anycast anycast anycast anycast anycast anycast"
+  # BigDataCloud exclusive fields
+  ["registry"]="registry registry registry registry registry network.registry"
+  ["bgp_prefix"]="bgp_prefix bgp_prefix bgp_prefix bgp_prefix bgp_prefix network.bgpPrefix"
+  ["plus_code"]="plus_code plus_code plus_code plus_code plus_code location.plusCode"
+  ["local_time"]="local_time local_time local_time local_time local_time location.timeZone.localTime"
+  ["utc_offset"]="utc_offset utc_offset utc_offset utc_offset utc_offset location.timeZone.utcOffset"
+  ["carrier_rank"]="carrier_rank carrier_rank carrier_rank carrier_rank carrier_rank network.carriers[0].rankText"
+)
+
+# Define display names and desired order of keys (for default output)
+typeset -A display_names
+display_names=(
+  ["ip"]="Public IP Address"
+  ["hostname"]="Hostname"
+  ["city"]="City"
+  ["region"]="Region/State"
+  ["country_code"]="Country Code"
+  ["country_name"]="Country Name"
+  ["continent_code"]="Continent Code"
+  ["continent_name"]="Continent Name"
+  ["loc"]="Location (Lat,Lon)"
+  ["map_link"]="Map Link" # Dynamically generated
+  ["postal"]="Postal Code"
+  ["timezone"]="Timezone"
+  ["org"]="Organization (AS Name)"
+  ["isp"]="ISP"
+  ["as"]="Autonomous System (ASN)"
+  ["as_domain"]="AS Domain"
+  ["bogon"]="Bogon IP (Private/Reserved)"
+  ["anycast"]="Anycast IP"
+  # BigDataCloud exclusive fields
+  ["registry"]="Registry"
+  ["bgp_prefix"]="BGP Prefix"
+  ["plus_code"]="Plus Code"
+  ["local_time"]="Local Time"
+  ["utc_offset"]="UTC Offset"
+  ["carrier_rank"]="Carrier Rank"
+)
+
+local ordered_keys=(
+  "ip"
+  "hostname"
+  "city"
+  "region"
+  "country_code"
+  "country_name"
+  "continent_code"
+  "continent_name"
+  "loc"
+  "plus_code" # BigDataCloud Plus Code
+  "map_link"  # Position map link here
+  "postal"
+  "timezone"
+  "local_time" # BigDataCloud local time
+  "utc_offset" # BigDataCloud UTC offset
+  "org"
+  "isp"
+  "as"
+  "as_domain"
+  "registry"     # BigDataCloud registry
+  "bgp_prefix"   # BigDataCloud BGP
+  "carrier_rank" # BigDataCloud carrier ranking
+  "bogon"
+  "anycast"
+)
+
+# --- Helper Functions ---
+
+# Extract nested JSON fields (for BigDataCloud)
+_myip_extract_nested_field() {
+  local json="$1"
+  local field_path="$2"
+
+  # Handle array access like "carriers[0].asn"
+  if [[ "$field_path" =~ \[([0-9]+)\] ]]; then
+    local array_index="$match[1]"
+    local before_bracket="${field_path%%\[*}"
+    local after_bracket="${field_path##*\]}"
+
+    # Remove leading dot if present
+    after_bracket="${after_bracket#.}"
+
+    if [[ -n "$after_bracket" ]]; then
+      # Get array element then extract field
+      echo "$json" | jq -r ".$before_bracket[$array_index].$after_bracket // empty" 2>/dev/null
+    else
+      # Just get array element
+      echo "$json" | jq -r ".$before_bracket[$array_index] // empty" 2>/dev/null
+    fi
+  elif [[ "$field_path" =~ \. ]]; then
+    # Handle nested field like "location.city"
+    echo "$json" | jq -r ".$field_path // empty" 2>/dev/null
+  else
+    # Handle simple field like "ip"
+    echo "$json" | jq -r ".$field_path // empty" 2>/dev/null
+  fi
+}
+
+# Extract field value with provider-specific handling
+_myip_extract_field_value() {
+  local json="$1"
+  local field_name="$2"
+  local provider="$3"
+  local field_mapping="$4"
+
+  if [[ "$provider" == "bigdatacloud" ]]; then
+    # Use nested extraction for BigDataCloud
+    _myip_extract_nested_field "$json" "$field_mapping"
+  else
+    # Use simple extraction for other providers
+    echo "$json" | jq -r ".$field_mapping // empty" 2>/dev/null
+  fi
+}
+
+# --- Helper function for printing usage ---
+_myip_show_help() {
+  echo "Usage: myip [OPTIONS]"
+  echo "Display public/local IP address details using various online providers."
+  echo ""
+  echo "Options:"
+  echo "  -q, --quick                     Display only the public IP address."
+  echo "  -v, --verbose                   Display standard details and the raw JSON response."
+  echo "  -p <name>, --provider <name>    Specify IP info provider. Supported: bigdatacloud (default), ipinfo, ipinfolite, ipapi, freeipapi, identme."
+  echo "  -6, --ipv6                      Force IPv6 check for public IP. Requires IPv6 connectivity."
+  echo "  -l, --local                     Display local (internal) IP addresses instead of public."
+  echo "  -o <format>, --output <format>  Specify output format: default (pretty), json, kv (key-value)."
+  echo "  -c, --copy                      Copy the main public IP address to the clipboard."
+  echo "  -f <field>, --field <field>     Output only a specific field (e.g., 'ip', 'city', 'country_name', 'as', 'as_domain')." # Updated
+  echo "  --no-cache                      Force a fresh lookup, bypass the cache."
+  echo "  -h, --help                      Show this help message and exit."
+  echo ""
+  echo "Examples:"
+  echo "  myip"
+  echo "  myip -q"
+  echo "  myip --provider ipapi -6"
+  echo "  myip --provider ipinfolite -f as_name" # Example for IPinfo Lite
+  echo "  myip -l"
+  echo "  myip -o json"
+  echo "  myip -f country_name"
+  echo "  myip -c"
+  echo "  myip --no-cache"
+  echo ""
+  echo "Note: API Keys (e.g., for ipinfo.io, ipinfolite) can be set via environment variables like MYIP_IPINFO_API_KEY or MYIP_IPINFOLITE_API_KEY." # Updated
+}
+
+# --- Parse Arguments ---
+local ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  -q | --quick)
+    QUICK_MODE=true
+    shift
+    ;;
+  -v | --verbose)
+    VERBOSE_MODE=true
+    shift
+    ;;
+  -6 | --ipv6)
+    IPV6_MODE=true
+    shift
+    ;;
+  -l | --local)
+    LOCAL_MODE=true
+    shift
+    ;;
+  -o | --output)
+    if (( $# >= 2 )) && [[ "$2" == "default" || "$2" == "json" || "$2" == "kv" ]]; then
+      OUTPUT_FORMAT="$2"
+      shift 2
+    else
+      echo "Error: Invalid or missing output format for -$1. Must be 'default', 'json', or 'kv'." >&2
+      _myip_show_help
+      return 1
+    fi
+    ;;
+  -c | --copy)
+    COPY_IP=true
+    shift
+    ;;
+  -f | --field)
+    if (( $# >= 2 )) && [[ -n "${field_map[$2]-}" ]]; then
+      SPECIFIC_FIELD="$2"
+      QUICK_MODE=true
+      shift 2 # Automatically go to quick mode for single field
+    else
+      echo "Error: Invalid or unknown field name for -$1." >&2
+      echo "Available fields: ${(@k)field_map}" >&2
+      _myip_show_help
+      return 1
+    fi
+    ;;
+  --no-cache)
+    NO_CACHE=true
+    shift
+    ;;
+  -p | --provider)
+    # Check if the provider is in the provider_urls associative array
+    if (( $# >= 2 )) && [[ -n "${provider_urls[$2]-}" ]]; then
+      SELECTED_PROVIDER="$2"
+      shift 2
+    else
+      echo "Error: Invalid or missing provider name for -$1. Supported: bigdatacloud, ipinfo, ipinfolite, ipapi, freeipapi, identme." >&2
+      _myip_show_help
+      return 1
+    fi
+    ;;
+  -h | --help)
+    _myip_show_help
+    return 0
+    ;;
+  *)
+    echo "Error: Unknown argument '$1'" >&2
+    _myip_show_help
+    return 1
+    ;;
+  esac
+done
+
+# --- Handle Local IP Mode ---
+if $LOCAL_MODE; then
+  if [[ "$OUTPUT_FORMAT" == "json" || "$OUTPUT_FORMAT" == "kv" ]]; then
+    echo "Error: Output formats 'json' and 'kv' are not supported for local IP mode yet." >&2
+    return 1
+  fi
+  echo "--- Local IP Addresses ---"
+  if command -v ip &>/dev/null; then # Linux 'ip' command
+    ip -o addr show scope global | awk '{split($4, a, "/"); print $2 ": " a[1] " ("$7")"}'
+  elif command -v ifconfig &>/dev/null; then # macOS/BSD 'ifconfig'
+    ifconfig | grep "inet " | grep -v 127.0.0.1 | awk '{print $NF " (Interface: " $1 ") : " $2}'
+  else
+    echo "Error: Neither 'ip' nor 'ifconfig' command found to get local IPs." >&2
+    return 1
+  fi
+  return 0
+fi
+
+# --- Public IP Fetching Logic ---
+local effective_provider="$SELECTED_PROVIDER"
+local attempts=("${SELECTED_PROVIDER}")
+for fallback_provider in "${FALLBACK_PROVIDERS[@]}"; do
+  [[ "$fallback_provider" == "$SELECTED_PROVIDER" ]] || attempts+=("$fallback_provider")
+done
+local success=false
+
+# Determine curl's IP version preference
+local curl_ip_flag=""
+if $IPV6_MODE; then
+  curl_ip_flag="-6" # Prefer IPv6
+else
+  curl_ip_flag="-4" # Prefer IPv4
+fi
+
+# --- Dependency Checks for Public IP Mode ---
+_cc_require_cmd curl jq || return 1
+
+# --- Cache Read ---
+if ! $NO_CACHE && [ -f "$CACHE_FILE" ]; then
+  local file_mod_time=$(stat -f "%m" "$CACHE_FILE" 2>/dev/null) # macOS
+  if [ -z "$file_mod_time" ]; then                              # Fallback for Linux
+    file_mod_time=$(stat -c "%Y" "$CACHE_FILE" 2>/dev/null)
+  fi
+
+  if [ -n "$file_mod_time" ] && (($(date +%s) - file_mod_time < CACHE_EXPIRY_SECONDS)); then
+    local cached_content=$(cat "$CACHE_FILE")
+    # Check if this is new format (with provider metadata) or old format (raw JSON)
+    local cached_provider=$(echo "$cached_content" | jq -r '.provider // empty' 2>/dev/null)
+    if [ -n "$cached_provider" ]; then
+      # New format: extract provider and data
+      JSON_RESPONSE=$(echo "$cached_content" | jq -r '.data')
+      effective_provider="cached ($cached_provider)"
+    else
+      # Old format: use raw JSON and current provider
+      JSON_RESPONSE="$cached_content"
+      effective_provider="cached ($effective_provider)"
+    fi
+
+    # Check if cached response is valid (contains IP)
+    local cached_ip_val=$(echo "$JSON_RESPONSE" | jq -r '."ip" // ."query" // ."ipAddress" // empty') # Use // empty for null/missing
+    if [ -n "$cached_ip_val" ]; then                                                                  # Check for non-empty string
+      success=true
+      if ! $QUICK_MODE && [[ "$OUTPUT_FORMAT" == "default" ]]; then
+        cc_info "Using cached data (expires in $((CACHE_EXPIRY_SECONDS - ($(date +%s) - file_mod_time))) seconds)..."
+      fi
+    else
+      # Cached file is invalid, remove it
+      if ! $QUICK_MODE; then echo "Warning: Cached data is invalid or missing IP. Forcing fresh lookup." >&2; fi
+      rm -f "$CACHE_FILE"
+    fi
+  fi
+fi
+
+# --- If not successful from cache, fetch from live providers ---
+if ! $success; then
+  for provider_attempt in "${attempts[@]}"; do
+    API_URL="${provider_urls[$provider_attempt]}"
+    local api_token="${API_TOKENS[$provider_attempt]:-}"
+    local auth_param="" # Initialize for each attempt
+
+    # API Key Integration and URL construction
+    # Get our own public IP (IPv4 or IPv6 based on flag) to query with, using ident.me
+    local current_public_ip="$(curl -fsS "$curl_ip_flag" --max-time "$CURL_TIMEOUT_SECONDS" https://ident.me)"
+    if [ -z "$current_public_ip" ]; then
+      if ! $QUICK_MODE; then echo "Error: Could not get current public IP via ident.me. Cannot proceed with $provider_attempt." >&2; fi
+      continue # Skip to next provider if we can't even get our own IP
+    fi
+
+    if [[ "$provider_attempt" == "ipinfo" ]]; then
+      API_URL="${API_URL}/${current_public_ip}/json" # ipinfo.io uses /IP/json
+      if [ -n "$api_token" ]; then
+        API_URL="${API_URL}?token=${api_token}" # Token as query param
+      fi
+    elif [[ "$provider_attempt" == "ipinfolite" ]]; then
+      API_URL="${API_URL}/${current_public_ip}" # api.ipinfo.io/lite uses /lite/IP
+      if [ -n "$api_token" ]; then
+        API_URL="${API_URL}?token=${api_token}" # Token as query param
+      fi
+    elif [[ "$provider_attempt" == "identme" ]]; then
+      API_URL="https://ident.me/json" # ident.me doesn't take IP in path for query, returns caller's
+    elif [[ "$provider_attempt" == "ipapi" ]]; then
+      API_URL="http://ip-api.com/json/${current_public_ip}" # ip-api uses /json/IP
+    elif [[ "$provider_attempt" == "freeipapi" ]]; then
+      API_URL="https://free.freeipapi.com/api/json/${current_public_ip}" # freeipapi uses /api/json/IP
+    elif [[ "$provider_attempt" == "bigdatacloud" ]]; then
+      API_URL="${API_URL}?key=${api_token}" # BigDataCloud requires API key
+    fi
+
+    if [ -z "$API_URL" ]; then
+      continue # Skip if URL not defined for this provider
+    fi
+
+    if ! $QUICK_MODE && [[ "$OUTPUT_FORMAT" == "default" ]]; then
+      cc_info "Fetching IP information from $provider_attempt..."
+    fi
+
+    local curl_args=(-fsS --max-time "$CURL_TIMEOUT_SECONDS" "$curl_ip_flag")
+    if [ -n "$auth_param" ]; then
+      curl_args+=("$auth_param")
+    fi
+
+    if JSON_RESPONSE=$(_cc_retry -n 3 -d 1 -m 4 -- curl "${curl_args[@]}" "$API_URL"); then
+      local curl_exit_code=0
+    else
+      local curl_exit_code=$?
+    fi
+
+    if [ $curl_exit_code -ne 0 ]; then
+      if ! $QUICK_MODE; then
+        echo "Warning: Curl failed for $provider_attempt (Exit code: $curl_exit_code). Trying next provider..." >&2
+        if $VERBOSE_MODE; then
+          # Re-run curl with -S (show errors) and --fail-with-body for more diagnostic info
+          echo "Curl Error Details: $(curl -sS --fail-with-body --max-time "$CURL_TIMEOUT_SECONDS" "$curl_ip_flag" "$API_URL" 2>&1 >/dev/null)" >&2
+        fi
+      fi
+      continue
+    fi
+
+    # Add a check for empty/invalid JSON_RESPONSE before piping to jq
+    if [ -z "$JSON_RESPONSE" ]; then
+      if ! $QUICK_MODE; then
+        echo "Warning: Received empty response from $provider_attempt. Trying next provider..." >&2
+      fi
+      continue
+    fi
+
+    # Determine validation IP field based on provider
+    local ip_field_for_validation
+    case "$provider_attempt" in
+    "ipinfo" | "identme" | "ipinfolite") ip_field_for_validation="ip" ;; # Added ipinfolite
+    "ipapi") ip_field_for_validation="query" ;;
+    "freeipapi") ip_field_for_validation="ipAddress" ;;
+    *) ip_field_for_validation="ip" ;; # Fallback, should ideally not happen
+    esac
+
+    # Validate JSON response for the main IP field
+    local ip_val=$(echo "$JSON_RESPONSE" | jq -r --arg field "$ip_field_for_validation" '.[$field] // empty')
+
+    if [ -n "$ip_val" ]; then # Check for non-empty string
+      success=true
+      effective_provider="$provider_attempt"
+      # --- Cache Write ---
+      mkdir -p "$CACHE_DIR" 2>/dev/null
+      # Save cache with provider metadata
+      jq -n --arg provider "$provider_attempt" --argjson data "$JSON_RESPONSE" '{"provider": $provider, "data": $data}' >"$CACHE_FILE"
+      break # Success, exit provider loop
+    else
+      if ! $QUICK_MODE; then
+        echo "Warning: Invalid or empty IP value found in response from $provider_attempt. Trying next provider..." >&2
+        if $VERBOSE_MODE; then
+          echo "Raw Response (Invalid IP Value):" >&2
+          echo "$JSON_RESPONSE" >&2
+        fi
+      fi
+      continue # IP value was empty or not found, try next provider
+    fi
+  done
+fi # End of public IP fetch from live providers
+
+if ! $success; then
+  cc_error "All configured providers failed to retrieve a valid public IP address." 
+  return 1
+fi
+
+# --- Process and Store All Fields into a Temp Array for Consistent Output ---
+typeset -A parsed_data
+for generic_key in "${ordered_keys[@]}"; do
+  local provider_keys_str="${field_map[$generic_key]}"
+  local current_value=""
+
+  # Handle special cases first that don't rely on field_map directly
+  if [[ "$generic_key" == "map_link" ]]; then
+    local lat=""
+    local lon=""
+
+    if [[ "$effective_provider" == "bigdatacloud"* ]] || [[ "$effective_provider" == "cached (bigdatacloud)" ]]; then
+      # BigDataCloud uses nested location fields
+      lat=$(_myip_extract_nested_field "$JSON_RESPONSE" "location.latitude")
+      lon=$(_myip_extract_nested_field "$JSON_RESPONSE" "location.longitude")
+    else
+      # First, try to get the 'loc' field as a string
+      local temp_loc_value=$(echo "$JSON_RESPONSE" | jq -r '.loc // empty')
+      if [ -n "$temp_loc_value" ] && [[ "$temp_loc_value" =~ ^[+-]?[0-9]*\.?[0-9]+,[+-]?[0-9]*\.?[0-9]+$ ]]; then
+        # Parse comma-separated lat,lon from 'loc' field
+        lat="${temp_loc_value%,*}"
+        lon="${temp_loc_value#*,}"
+      else
+        # Fall back to individual latitude and longitude fields
+        lat=$(echo "$JSON_RESPONSE" | jq -r '.lat // .latitude // empty')
+        lon=$(echo "$JSON_RESPONSE" | jq -r '.lon // .longitude // empty')
+      fi
+    fi
+
+    # If we found valid lat/lon, generate a map link
+    if [ -n "$lat" ] && [ -n "$lon" ] && [[ "$lat" =~ ^[+-]?[0-9]*\.?[0-9]+$ ]] && [[ "$lon" =~ ^[+-]?[0-9]*\.?[0-9]+$ ]]; then
+      current_value="https://www.google.com/maps/search/?api=1&query=${lat},${lon}"
+    fi
+  elif [[ "$generic_key" == "country_name" ]]; then
+    if [[ "$effective_provider" == "bigdatacloud"* ]] || [[ "$effective_provider" == "cached (bigdatacloud)" ]]; then
+      current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "country.name")
+    else
+      # ipinfo uses country_name, most others use country
+      current_value=$(echo "$JSON_RESPONSE" | jq -r '.country_name // .country // empty')
+    fi
+  elif [[ "$generic_key" == "continent_name" ]]; then
+    if [[ "$effective_provider" == "bigdatacloud"* ]] || [[ "$effective_provider" == "cached (bigdatacloud)" ]]; then
+      current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "location.continent")
+    else
+      current_value=$(echo "$JSON_RESPONSE" | jq -r '.continent // empty')
+    fi
+  elif [[ "$generic_key" == "continent_code" ]]; then
+    if [[ "$effective_provider" == "bigdatacloud"* ]] || [[ "$effective_provider" == "cached (bigdatacloud)" ]]; then
+      current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "location.continentCode")
+    else
+      current_value=$(echo "$JSON_RESPONSE" | jq -r '.continent_code // empty')
+    fi
+  elif [[ "$generic_key" == "loc" ]]; then
+    # This field will store the raw 'loc' string if available, or combined lat,lon
+    if [[ "$effective_provider" == "bigdatacloud"* ]] || [[ "$effective_provider" == "cached (bigdatacloud)" ]]; then
+      local lat_val=$(_myip_extract_nested_field "$JSON_RESPONSE" "location.latitude")
+      local lon_val=$(_myip_extract_nested_field "$JSON_RESPONSE" "location.longitude")
+      if [ -n "$lat_val" ] && [ -n "$lon_val" ]; then
+        current_value="${lat_val},${lon_val}"
+      fi
+    else
+      local loc_direct=$(echo "$JSON_RESPONSE" | jq -r '."loc" // empty')
+      if [ -n "$loc_direct" ]; then
+        current_value="$loc_direct"
+      else
+        local lat_val=$(echo "$JSON_RESPONSE" | jq -r '.lat // empty')
+        local lon_val=$(echo "$JSON_RESPONSE" | jq -r '.lon // empty')
+        if [ -z "$lat_val" ] || [ -z "$lon_val" ]; then
+          lat_val=$(echo "$JSON_RESPONSE" | jq -r '.latitude // empty')
+          lon_val=$(echo "$JSON_RESPONSE" | jq -r '.longitude // empty')
+        fi
+        if [ -n "$lat_val" ] && [ -n "$lon_val" ]; then
+          current_value="${lat_val},${lon_val}"
+        fi
+      fi
+    fi
+  else # General field mapping
+    if [[ "$effective_provider" == "bigdatacloud"* ]] || [[ "$effective_provider" == "cached (bigdatacloud)" ]]; then
+      # BigDataCloud-specific field extraction
+      case "$generic_key" in
+      "ip") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "ip") ;;
+      "hostname") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "network.organisation") ;;
+      "city") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "location.city") ;;
+      "region") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "location.principalSubdivision") ;;
+      "country_code") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "country.isoAlpha2") ;;
+      "country_name") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "country.name") ;;
+      "continent_code") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "location.continentCode") ;;
+      "continent_name") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "location.continent") ;;
+      "postal") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "location.postcode") ;;
+      "timezone") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "location.timeZone.ianaTimeId") ;;
+      "org") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "network.organisation") ;;
+      "isp") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "network.organisation") ;;
+      "as") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "network.carriers[0].asn") ;;
+      "as_domain") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "network.carriers[0].organisation") ;;
+      "bogon") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "network.isBogon") ;;
+      "registry") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "network.registry") ;;
+      "bgp_prefix") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "network.bgpPrefix") ;;
+      "plus_code") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "location.plusCode") ;;
+      "local_time") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "location.timeZone.localTime") ;;
+      "utc_offset") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "location.timeZone.utcOffset") ;;
+      "carrier_rank") current_value=$(_myip_extract_nested_field "$JSON_RESPONSE" "network.carriers[0].rankText") ;;
+      *) current_value="N/A" ;;
+      esac
+    else
+      # Original provider field extraction
+      local provider_keys=(${=provider_keys_str})
+      for p_key in "${provider_keys[@]}"; do
+        current_value=$(echo "$JSON_RESPONSE" | jq -r --arg key "$p_key" '.[$key] // empty')
+        if [ -n "$current_value" ] && [ "$current_value" != "null" ]; then break; fi
+      done
+    fi
+  fi
+
+  parsed_data[$generic_key]="${current_value:-N/A}" # Store 'N/A' if value is still empty/null
+done
+
+# --- Output based on format and specific field ---
+if $COPY_IP; then
+  local ip_to_copy="${parsed_data[ip]}"
+  if [ "$ip_to_copy" = "N/A" ]; then
+    cc_error "Could not retrieve IP to copy."
+  else
+    if command -v pbcopy &>/dev/null; then # macOS
+      echo -n "$ip_to_copy" | pbcopy
+      echo "Public IP '$ip_to_copy' copied to clipboard."
+    elif command -v xclip &>/dev/null; then # Linux (requires xclip)
+      echo -n "$ip_to_copy" | xclip -selection clipboard
+      echo "Public IP '$ip_to_copy' copied to clipboard (xclip)."
+    elif command -v xsel &>/dev/null; then # Linux (requires xsel)
+      echo -n "$ip_to_copy" | xsel --clipboard
+      echo "Public IP '$ip_to_copy' copied to clipboard (xsel)."
+    else
+      echo "Error: No clipboard utility (pbcopy, xclip, xsel) found to copy IP." >&2
+    fi
+  fi
+  # If copy is the only action, exit here
+  if $QUICK_MODE && [ -z "$SPECIFIC_FIELD" ] && [[ "$OUTPUT_FORMAT" == "default" ]]; then
+    return 0
+  fi
+fi
+
+if [ -n "$SPECIFIC_FIELD" ]; then
+  local field_value="${parsed_data[$SPECIFIC_FIELD]}"
+  if [ "$field_value" = "N/A" ]; then
+    cc_error "Field '$SPECIFIC_FIELD' not available."
+    return 1
+  else
+    echo "$field_value"
+  fi
+  return 0 # Exit after printing specific field
+fi
+
+echo "" # Add a blank line for better readability
+
+case "$OUTPUT_FORMAT" in
+"json")
+  local -a jq_args
+  jq_args=()
+  for key in "${ordered_keys[@]}"; do
+    jq_args+=(--arg "$key" "${parsed_data[$key]}")
+  done
+  jq -n "${jq_args[@]}" '{
+    ip: $ip, hostname: $hostname, city: $city, region: $region,
+    country_code: $country_code, country_name: $country_name,
+    continent_code: $continent_code, continent_name: $continent_name,
+    loc: $loc, plus_code: $plus_code, map_link: $map_link,
+    postal: $postal, timezone: $timezone, local_time: $local_time,
+    utc_offset: $utc_offset, org: $org, isp: $isp, "as": $as,
+    as_domain: $as_domain, registry: $registry, bgp_prefix: $bgp_prefix,
+    carrier_rank: $carrier_rank, bogon: $bogon, anycast: $anycast
+  }'
+  ;;
+"kv")
+  for key in "${ordered_keys[@]}"; do
+    jq -rn --arg key "$key" --arg value "${parsed_data[$key]}" '$key + "=" + ($value | @json)'
+  done
+  ;;
+"default")
+  command -v cc-table >/dev/null 2>&1 || {
+    cc_error "cc-table is required for default output."
+    return 1
+  }
+
+  local rows_json='[]'
+
+  for key in "${ordered_keys[@]}"; do
+    local display_name="${display_names[$key]:-$key}"
+    local value="${parsed_data[$key]}"
+
+    rows_json=$(
+      jq -cn \
+        --argjson rows "$rows_json" \
+        --arg label "$display_name" \
+        --arg value "$value" \
+        '$rows + [[$label, $value]]'
+    ) || return 1
+  done
+
+  print
+  cc_info "Public IP Details (Provider: $effective_provider)"
+
+  jq -cn \
+    --argjson rows "$rows_json" \
+    '{
+      headers: ["FIELD", "VALUE"],
+      rows: $rows
+    }' |
+    command cc-table --color auto --width "${COLUMNS:-100}" ||
+      return 1
+  ;;
+esac
+
+# --- Verbose Mode ---
+if $VERBOSE_MODE; then
+  echo "\n--- Raw JSON Response from $effective_provider ---"
+  echo "$JSON_RESPONSE" | jq . # Pretty print the JSON
+  echo "--------------------------------------------------"
+fi

@@ -1,0 +1,34 @@
+#compdef restore
+
+_restore() {
+  local -a targets
+
+  _arguments \
+    '(-h --help)'{-h,--help}'[Display help]' \
+    '(-n --dry-run)'{-n,--dry-run}'[Print commands without running them]' \
+    '(*)--all[Apply every restore target]' \
+    '*:target:->target'
+
+  case "$state" in
+    target)
+      targets=(
+        'brew:Restore from Brewfile'
+        'rustup:Install Rust toolchains and components'
+        'cargo:Reinstall cargo crates'
+        'go:Reinstall go binaries (gup import)'
+        'npm:Reinstall global npm packages'
+        'pnpm:Reinstall global pnpm packages'
+      )
+
+      # hide targets already typed
+      local t
+      for t in "${words[@]:1}"; do
+        targets=("${(@)targets:#${t}:*}")
+      done
+
+      _describe 'restore target' targets
+      ;;
+  esac
+}
+
+_restore "$@"

@@ -1,0 +1,31 @@
+#compdef backup
+
+_backup() {
+  local -a targets
+
+  _arguments \
+    '*:target:->target'
+
+  case "$state" in
+    target)
+      targets=(
+        'brew:Brewfile and brew leaves'
+        'go:Go-installed binaries (gup export)'
+        'cargo:Cargo-installed crates'
+        'rustup:Rust toolchains and components'
+        'npm:Global npm packages (current Node version)'
+        'pnpm:Global pnpm packages'
+      )
+
+      # hide targets already typed on the command line
+      local t
+      for t in "${words[@]:1}"; do
+        targets=("${(@)targets:#${t}:*}")
+      done
+
+      _describe 'backup target' targets
+      ;;
+  esac
+}
+
+_backup "$@"

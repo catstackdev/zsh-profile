@@ -1,0 +1,86 @@
+#compdef zk zkacc zkserver
+
+_zk() {
+  local -a cmds aliases flags cfgs services
+  local cfg notebook_dir base
+
+  notebook_dir="${ZK_NOTEBOOK_DIR:-$HOME/personal-notes}"
+
+  # zkacc / zkserver completion
+  if [[ "$words[1]" == "zkacc" || "$words[1]" == "zkserver" ]]; then
+
+    if [[ "$words[1]" == "zkacc" ]]; then
+      base="$notebook_dir/accounts"
+    else
+      base="$notebook_dir/servers"
+    fi
+
+    # First argument: service directory
+    if (( CURRENT == 2 )); then
+      if [[ -d "$base" ]]; then
+        services=("$base"/*(/N:t))
+        (( ${#services} )) && \
+          _describe -t services 'service' services
+      fi
+      return
+    fi
+
+    # Label and login are free-text arguments
+    return
+  fi
+
+  # zk configuration files
+  cfgs=(
+    "${XDG_CONFIG_HOME:-$HOME/.config}/zk/config.toml"
+    "$notebook_dir/.zk/config.toml"
+  )
+
+  # First argument: subcommand + config aliases
+  if (( CURRENT == 2 )); then
+    cmds=(
+      'new:Create a new note'
+      'edit:Edit notes'
+      'list:List notes'
+      'index:Index the notebook'
+      'init:Create a notebook'
+      'graph:Produce a graph of notes'
+      'tag:Manage tags'
+      'lsp:Run the LSP server'
+    )
+
+    for cfg in $cfgs; do
+      [[ -f "$cfg" ]] || continue
+
+      aliases+=(${(f)"$(awk '
+        /^\[alias\]/ { in_a=1; next }
+        /^\[/        { in_a=0 }
+        in_a && /^[a-zA-Z0-9_-]+[ \t]*=/ {
+          k=$1
+          sub(/[ \t]*=.*/, "", k)
+          print k
+        }
+      ' "$cfg")"})
+    done
+
+    aliases=(${(u)aliases})
+
+    _describe -t commands 'command' cmds
+    (( ${#aliases} )) && \
+      _describe -t aliases 'alias' aliases
+
+    return
+  fi
+
+  # Later arguments: flags from zk <cmd> --help
+  flags=(${(f)"$(
+    command zk "${words[2]}" --help 2>/dev/null |
+      grep -oE '^ +(-[a-zA-Z], )?--[a-z0-9-]+' |
+      grep -oE -- '--[a-z0-9-]+'
+  )"})
+
+  (( ${#flags} )) && _describe -t flags 'flag' flags
+
+  _files
+}
+
+_zk "$@"

@@ -1,0 +1,30 @@
+#compdef update
+
+_update() {
+  local -a components
+
+  _arguments \
+    '(- *)-h[Display help]' \
+    '(- *)--help[Display help]' \
+    '(- *)--all[Run all updates]' \
+    '*:component:->component'
+
+  case "$state" in
+  component)
+    components=(
+      'macos:Run macOS software update'
+      'brew:Update Homebrew packages'
+      'npm:Update global npm packages'
+      'omz:Update Oh My Zsh'
+      'gems:Update global Ruby gems'
+      'rust:Update Rust toolchains (rustup)'
+      'cargo:Update cargo-installed binaries'
+      'go:Update go-installed binaries'
+    )
+
+    _describe 'update component' components
+    ;;
+  esac
+}
+
+_update "$@"

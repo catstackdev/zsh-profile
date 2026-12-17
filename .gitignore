@@ -1,0 +1,9 @@
+docs/
+backup/
+cache/*
+logs/*
+**.env
+
+# Third-party plugins
+/plugins/*
+!/plugins/install.zsh

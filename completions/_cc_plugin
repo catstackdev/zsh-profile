@@ -1,0 +1,35 @@
+#compdef cc_plugin
+
+_cc_plugin() {
+  local -a commands
+  commands=(
+    'check:Check installed plugins'
+    'install:Install a plugin'
+    'update:Update a plugin'
+    'update-all:Update all plugins'
+  )
+
+  _arguments -C \
+    '1:command:->command' \
+    '*::argument:->arguments'
+
+  case "$state" in
+    command)
+      _describe 'plugin command' commands
+      ;;
+    arguments)
+      case "${words[2]}" in
+        install)
+          _arguments \
+            '1:plugin name:' \
+            '2:repository URL:'
+          ;;
+        update)
+          _arguments '1:plugin name:'
+          ;;
+      esac
+      ;;
+  esac
+}
+
+_cc_plugin "$@"

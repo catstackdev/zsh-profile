@@ -1,0 +1,14 @@
+#!/bin/zsh
+
+source "$(brew --prefix)/share/zsh-history-substring-search/zsh-history-substring-search.zsh"
+
+# History substring search
+HISTORY_SUBSTRING_SEARCH_ENSURE_UNIQUE=1
+
+zmodload zsh/terminfo
+
+bindkey -M emacs "$terminfo[kcuu1]" history-substring-search-up
+bindkey -M emacs "$terminfo[kcud1]" history-substring-search-down
+
+bindkey -M viins "$terminfo[kcuu1]" history-substring-search-up
+bindkey -M viins "$terminfo[kcud1]" history-substring-search-down

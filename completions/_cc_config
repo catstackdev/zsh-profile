@@ -1,0 +1,18 @@
+#compdef cc_config
+
+_cc_config() {
+  emulate -L zsh
+
+  # Complete only the first argument
+  (( CURRENT == 2 )) || return 0
+
+  local -a configs
+  local key
+
+  # Main config keys
+  for key in "${(@k)CC_CONFIG_FILES}"; do
+    configs+=("$key:${CC_CONFIG_FILES[$key]}")
+  done
+
+  _describe -t configs 'config' configs
+}

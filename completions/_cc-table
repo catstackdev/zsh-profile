@@ -1,0 +1,42 @@
+#compdef cc-table
+
+autoload -U is-at-least
+
+_cc-table() {
+    typeset -A opt_args
+    typeset -a _arguments_options
+    local ret=1
+
+    if is-at-least 5.2; then
+        _arguments_options=(-s -S -C)
+    else
+        _arguments_options=(-s -C)
+    fi
+
+    local context curcontext="$curcontext" state line
+    _arguments "${_arguments_options[@]}" : \
+'-w+[Maximum table width in terminal columns]:COLUMNS:_default' \
+'--width=[Maximum table width in terminal columns]:COLUMNS:_default' \
+'--preset=[Table border style]:PRESET:(utf8 ascii)' \
+'*--align=[]:ALIGNMENTS:(left center right)' \
+'--color=[Color output mode]:COLOR:(auto always never)' \
+'--completion=[Generate shell completion script]:SHELL:(bash elvish fish powershell zsh)' \
+'--no-header[Hide the table header]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'-V[Print version]' \
+'--version[Print version]' \
+&& ret=0
+}
+
+(( $+functions[_cc-table_commands] )) ||
+_cc-table_commands() {
+    local commands; commands=()
+    _describe -t commands 'cc-table commands' commands "$@"
+}
+
+if [ "$funcstack[1]" = "_cc-table" ]; then
+    _cc-table "$@"
+else
+    compdef _cc-table cc-table
+fi

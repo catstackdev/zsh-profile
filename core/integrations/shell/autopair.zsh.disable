@@ -1,0 +1,4 @@
+#!/bin/zsh
+# autopair.zsh
+[[ -o interactive ]] || return 0
+source "$(brew --prefix zsh-autopair)/share/zsh-autopair/autopair.zsh"

@@ -1,0 +1,17 @@
+#compdef myip
+
+_myip() {
+  _arguments -s -S \
+    '(-q --quick)'{-q,--quick}'[Use quick lookup]' \
+    '(-v --verbose)'{-v,--verbose}'[Show detailed information]' \
+    '(-6 --ipv6)'{-6,--ipv6}'[Use IPv6]' \
+    '(-l --local)'{-l,--local}'[Show local IP]' \
+    '(-p --provider)'{-p,--provider}'[Select IP provider]:provider:' \
+    '(-o --output)'{-o,--output}'[Select output format]:format:(default json kv)' \
+    '(-c --copy)'{-c,--copy}'[Copy result to clipboard]' \
+    '(-f --field)'{-f,--field}'[Output a specific field]:field:' \
+    '--no-cache[Disable cache]' \
+    '(-h --help)'{-h,--help}'[Show help]'
+}
+
+_myip "$@"
