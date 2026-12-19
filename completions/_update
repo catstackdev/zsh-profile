@@ -20,6 +20,7 @@ _update() {
       'rust:Update Rust toolchains (rustup)'
       'cargo:Update cargo-installed binaries'
       'go:Update go-installed binaries'
+      'uv:Update uv and uv-managed global tools'
     )
 
     _describe 'update component' components

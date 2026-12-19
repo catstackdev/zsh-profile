@@ -11,3 +11,5 @@ _cc_lazy::function update "update.zsh"
 _cc_lazy::functions "file-shotcut.zsh" note config
 
 _cc_source_once "setup/init.zsh"
+
+_cc_lazy::function cc_launchagents "launchagents.zsh"

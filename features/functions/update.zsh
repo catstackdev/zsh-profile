@@ -22,6 +22,7 @@ Options:
   rust        Update Rust toolchains (rustup).
   cargo       Upgrade cargo-installed binaries.
   go          Upgrade go-installed binaries.
+  uv          Update uv and uv-managed global tools.
   -h, --help  Display this help message.
 EOF
 }
@@ -87,13 +88,20 @@ _update::go() {
   cc_info "🐹 Upgrading go-installed binaries..."
   gup update
 }
+_update::uv() {
+  _update::need uv || return 0
+
+  cc_info "🐍 Updating uv..."
+  uv self update &&
+    uv tool upgrade --all
+}
 
 # --- Public entry point ---
 
 update() {
   emulate -L zsh
 
-  local -a all_components=(macos brew omz npm gems rust cargo go)
+  local -a all_components=(macos brew omz npm gems rust cargo go uv)
   local -a components
   local component rc
 

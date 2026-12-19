@@ -1,0 +1,20 @@
+#compdef cc_launchagents
+
+_cc_launchagents() {
+  case $CURRENT in
+    2)
+      local -a actions
+      actions=(
+        'start:Start a LaunchAgent'
+        'stop:Stop a LaunchAgent'
+        'restart:Restart a LaunchAgent'
+      )
+      _describe 'action' actions
+      ;;
+    3)
+      _files -W "$HOME/Library/LaunchAgents" -g '*.plist'
+      ;;
+  esac
+}
+
+_cc_launchagents "$@"
